@@ -7,10 +7,13 @@ copy the text.
 - When it finds a code, the camera freezes and shows the code closest to the centre of the frame.
   You can select the text, or tap **Copy**, **Share**, **Open** (http/https links only), or **Scan again**.
 - **Read text**: freezes the current camera frame and reads the text in it (on-device OCR, Latin
-  script), with the same Copy, Share, Open and Scan again options. Open uses the first http/https
-  link in the text.
+  script). The text becomes selectable right in the picture: long-press to select part of it, or
+  tap **Copy all**. **Reset** goes back to the camera. If the text is tilted, the picture is
+  turned so the text is level.
 - Flashlight toggle.
 - Scan from an image with the system photo picker, or share an image to QR App from another app.
+  The image is checked for a code first, then for text. When a code is found, **Read text** reads
+  the text in the same picture instead.
 - Follows the system light/dark theme.
 
 ## Privacy

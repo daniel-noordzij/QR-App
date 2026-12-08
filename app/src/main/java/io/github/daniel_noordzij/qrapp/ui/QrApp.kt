@@ -23,6 +23,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -64,33 +65,57 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextGeometricTransform
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import io.github.daniel_noordzij.qrapp.R
+import io.github.daniel_noordzij.qrapp.RecognizedText
 import io.github.daniel_noordzij.qrapp.ScanState
 import io.github.daniel_noordzij.qrapp.ScanViewModel
 import io.github.daniel_noordzij.qrapp.ScannedCode
+import io.github.daniel_noordzij.qrapp.TextLine
 import io.github.daniel_noordzij.qrapp.copyToClipboard
 import io.github.daniel_noordzij.qrapp.openAppSettings
 import io.github.daniel_noordzij.qrapp.openLink
 import io.github.daniel_noordzij.qrapp.shareText
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import android.graphics.Color as AndroidColor
 
 @Composable
@@ -159,12 +184,23 @@ fun QrApp(viewModel: ScanViewModel) {
 
         ScanState.Processing -> ProcessingScreen()
 
-        is ScanState.Recognizing -> RecognizingScreen(image = state.image)
+        is ScanState.Recognizing -> TextScreen(
+            image = state.image,
+            text = null,
+            onReset = viewModel::scanAgain,
+        )
 
         is ScanState.Found -> FoundScreen(
             code = state.code,
             image = state.image,
+            onReadText = viewModel::recognizeText,
             onScanAgain = viewModel::scanAgain,
+        )
+
+        is ScanState.TextFound -> TextScreen(
+            image = state.image,
+            text = state.text,
+            onReset = viewModel::scanAgain,
         )
 
         is ScanState.Failed -> FailedScreen(
@@ -393,28 +429,218 @@ private fun ProcessingScreen() {
     }
 }
 
-/** The frozen frame, dimmed, while its text is being read. */
+/**
+ * The text read from a frame or image. Each line is laid over the picture as invisible,
+ * selectable text, so the text can be selected right in the picture. While [text] is null,
+ * the text is still being read.
+ */
 @Composable
-private fun RecognizingScreen(image: Bitmap) {
-    Box(
-        contentAlignment = Alignment.Center,
+private fun TextScreen(image: Bitmap, text: RecognizedText?, onReset: () -> Unit) {
+    val context = LocalContext.current
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black),
     ) {
-        FrozenFrame(image, emptyList(), Modifier.fillMaxSize())
         Box(
-            Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.4f)),
-        )
-        CircularProgressIndicator(color = Color.White)
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                ),
+        ) {
+            // Text selection only works on level text, so turn the picture to level the text.
+            val turn = remember(text) { text?.lines?.levellingTurn() ?: 0f }
+            TextPicture(image, text?.lines, turn, Modifier.fillMaxSize())
+            if (text == null) {
+                CircularProgressIndicator(color = Color.White)
+            } else {
+                SensitiveCopies {
+                    SelectionContainer(Modifier.fillMaxSize()) {
+                        SelectableLines(image, text.lines, turn, Modifier.fillMaxSize())
+                    }
+                }
+            }
+        }
+        BottomPanel {
+            Text(
+                text = stringResource(if (text == null) R.string.reading_text else R.string.select_text_hint),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { text?.let { copyToClipboard(context, it.fullText) } },
+                    enabled = text != null,
+                ) {
+                    ButtonContent(R.drawable.ic_copy, R.string.copy_all)
+                }
+                OutlinedButton(onClick = onReset) {
+                    ButtonContent(R.drawable.ic_refresh, R.string.reset)
+                }
+            }
+        }
     }
+}
+
+/**
+ * The picture, turned by [turn] degrees. Once the text is read ([lines] not null), everything
+ * but the lines of text is dimmed, so it's clear what can be selected; until then, all of it is.
+ */
+@Composable
+private fun TextPicture(image: Bitmap, lines: List<TextLine>?, turn: Float, modifier: Modifier = Modifier) {
+    val bitmap = remember(image) { image.asImageBitmap() }
+    Canvas(modifier) {
+        val picture = PictureMapping(size, image, turn)
+        with(picture) { drawPicture(bitmap) }
+        if (lines == null) {
+            drawRect(Color.Black.copy(alpha = 0.4f))
+            return@Canvas
+        }
+        val outlines = Path().apply {
+            for (line in lines) addOutline(line.corners.map(picture::map))
+        }
+        val scrim = Path().apply {
+            fillType = PathFillType.EvenOdd
+            addRect(Rect(Offset.Zero, size))
+            addPath(outlines)
+        }
+        drawPath(scrim, Color.Black.copy(alpha = 0.45f))
+        drawPath(
+            outlines,
+            Color.White.copy(alpha = 0.6f),
+            style = Stroke(width = 1.dp.toPx(), join = StrokeJoin.Round),
+        )
+    }
+}
+
+/**
+ * How far to turn the picture so its text is level: the slant most of the text has (the
+ * median slant of the lines, weighted by their length), so one odd line doesn't tip the rest.
+ * Small slants are left alone.
+ */
+private fun List<TextLine>.levellingTurn(): Float {
+    class Slant(val degrees: Double, val length: Double)
+    val slants = mapNotNull { line ->
+        val dx = (line.corners[1].x - line.corners[0].x).toDouble()
+        val dy = (line.corners[1].y - line.corners[0].y).toDouble()
+        val length = hypot(dx, dy)
+        if (length > 0) Slant(Math.toDegrees(atan2(dy, dx)), length) else null
+    }
+    if (slants.isEmpty()) return 0f
+    // Measure the slants from their overall direction, so text that is upside down doesn't
+    // wrap around from +180 to -180 degrees.
+    val overall = Math.toDegrees(
+        atan2(
+            slants.sumOf { sin(Math.toRadians(it.degrees)) * it.length },
+            slants.sumOf { cos(Math.toRadians(it.degrees)) * it.length },
+        ),
+    )
+    val relative = slants
+        .map { Slant(normalizeDegrees(it.degrees - overall), it.length) }
+        .sortedBy { it.degrees }
+    var remaining = relative.sumOf { it.length } / 2
+    var median = relative.last().degrees
+    for (slant in relative) {
+        remaining -= slant.length
+        if (remaining <= 0) {
+            median = slant.degrees
+            break
+        }
+    }
+    val slant = normalizeDegrees(overall + median).toFloat()
+    return if (abs(slant) < MIN_TURN_DEGREES) 0f else -slant
+}
+
+/** The same angle, between -180 and 180 degrees. */
+private fun normalizeDegrees(degrees: Double): Double = (degrees % 360 + 540) % 360 - 180
+
+/** Below this slant, the level selection boxes still cover the text well enough. */
+private const val MIN_TURN_DEGREES = 2f
+
+/**
+ * Each line as invisible text over the same spot in the picture, sized to cover it, so
+ * selecting it looks like selecting the text in the picture itself. Selecting across lines
+ * copies them with a line break between each.
+ */
+@Composable
+private fun SelectableLines(image: Bitmap, lines: List<TextLine>, turn: Float, modifier: Modifier = Modifier) {
+    BoxWithConstraints(modifier) {
+        val density = LocalDensity.current
+        val measurer = rememberTextMeasurer()
+        val area = Size(constraints.maxWidth.toFloat(), constraints.maxHeight.toFloat())
+        val placed = remember(image, lines, turn, area, density, measurer) {
+            val picture = PictureMapping(area, image, turn)
+            lines.mapNotNull { it.placeOn(picture, measurer, density) }
+        }
+        Layout(
+            content = {
+                for (line in placed) {
+                    Text(
+                        text = line.text,
+                        color = Color.Transparent,
+                        style = line.style,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        ) { measurables, constraints ->
+            val placeables = measurables.map { it.measure(Constraints()) }
+            layout(constraints.maxWidth, constraints.maxHeight) {
+                placeables.forEachIndexed { i, placeable ->
+                    val center = placed[i].center
+                    placeable.place(
+                        (center.x - placeable.width / 2f).roundToInt(),
+                        (center.y - placeable.height / 2f).roundToInt(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private class PlacedLine(val text: String, val style: TextStyle, val center: Offset)
+
+/**
+ * Sizes the line's text to cover the line in the picture: the font follows the height of the
+ * line and the text is stretched to its width. A line that is still slanted (when lines lean
+ * different ways) gets a level box through its middle that spans the same width.
+ */
+private fun TextLine.placeOn(picture: PictureMapping, measurer: TextMeasurer, density: Density): PlacedLine? {
+    val points = corners.map(picture::map)
+    val height = (points[3] - points[0]).getDistance()
+    if (height < 1f) return null
+    val width = max(abs(points[1].x - points[0].x), height)
+    val style = with(density) {
+        TextStyle(
+            fontSize = (height * 0.8f).toSp(),
+            lineHeight = height.toSp(),
+            lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
+        )
+    }
+    val naturalWidth = measurer.measure(text, style, maxLines = 1, softWrap = false).size.width
+    if (naturalWidth <= 0) return null
+    val center = Offset(points.map { it.x }.average().toFloat(), points.map { it.y }.average().toFloat())
+    return PlacedLine(
+        text = text,
+        style = style.copy(textGeometricTransform = TextGeometricTransform(scaleX = width / naturalWidth)),
+        center = center,
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FoundScreen(code: ScannedCode, image: Bitmap?, onScanAgain: () -> Unit) {
+private fun FoundScreen(
+    code: ScannedCode,
+    image: Bitmap?,
+    onReadText: (Bitmap) -> Unit,
+    onScanAgain: () -> Unit,
+) {
     val context = LocalContext.current
     Box(
         Modifier
@@ -430,15 +656,17 @@ private fun FoundScreen(code: ScannedCode, image: Bitmap?, onScanAgain: () -> Un
             )
             val windowHeight = LocalWindowInfo.current.containerSize.height
             val maxTextHeight = with(LocalDensity.current) { (windowHeight * 0.3f).toDp() }
-            SelectionContainer {
-                Text(
-                    text = code.text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = maxTextHeight)
-                        .verticalScroll(rememberScrollState()),
-                )
+            SensitiveCopies {
+                SelectionContainer {
+                    Text(
+                        text = code.text,
+                        style = MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = maxTextHeight)
+                            .verticalScroll(rememberScrollState()),
+                    )
+                }
             }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -453,6 +681,11 @@ private fun FoundScreen(code: ScannedCode, image: Bitmap?, onScanAgain: () -> Un
                 code.link?.let { link ->
                     FilledTonalButton(onClick = { openLink(context, link) }) {
                         ButtonContent(R.drawable.ic_open_in_new, R.string.open)
+                    }
+                }
+                if (image != null) {
+                    FilledTonalButton(onClick = { onReadText(image) }) {
+                        ButtonContent(R.drawable.ic_text, R.string.read_text)
                     }
                 }
                 OutlinedButton(onClick = onScanAgain) {
@@ -529,7 +762,7 @@ private fun ButtonContent(@DrawableRes icon: Int, @StringRes label: Int) {
     Text(stringResource(label))
 }
 
-/** The frozen camera frame (or the scanned image) with the chosen code or the text outlined. */
+/** The frozen camera frame (or the scanned image), with the chosen code outlined. */
 @Composable
 private fun FrozenFrame(image: Bitmap?, outlines: List<List<PointF>>, modifier: Modifier = Modifier) {
     if (image == null) return
@@ -545,19 +778,9 @@ private fun FrozenFrame(image: Bitmap?, outlines: List<List<PointF>>, modifier: 
         val shapes = outlines.filter { it.size >= 3 }
         if (shapes.isNotEmpty()) {
             Canvas(Modifier.fillMaxSize()) {
-                // Same mapping as ContentScale.Fit: scale to fit, then centre.
-                val scale = min(size.width / image.width, size.height / image.height)
-                val dx = (size.width - image.width * scale) / 2f
-                val dy = (size.height - image.height * scale) / 2f
+                val picture = PictureMapping(size, image)
                 val path = Path().apply {
-                    for (outline in shapes) {
-                        outline.forEachIndexed { i, p ->
-                            val x = dx + p.x * scale
-                            val y = dy + p.y * scale
-                            if (i == 0) moveTo(x, y) else lineTo(x, y)
-                        }
-                        close()
-                    }
+                    for (outline in shapes) addOutline(outline.map(picture::map))
                 }
                 drawPath(path, highlight.copy(alpha = 0.3f))
                 drawPath(
@@ -568,4 +791,48 @@ private fun FrozenFrame(image: Bitmap?, outlines: List<List<PointF>>, modifier: 
             }
         }
     }
+}
+
+/**
+ * Where the picture appears in an area: turned by [turn] degrees (clockwise) around its centre,
+ * then scaled to fit and centred. With no turn, this is how [ContentScale.Fit] shows it.
+ */
+private class PictureMapping(area: Size, private val image: Bitmap, private val turn: Float = 0f) {
+    private val cos: Float
+    private val sin: Float
+    private val scale: Float
+    private val center = Offset(area.width / 2f, area.height / 2f)
+
+    init {
+        val radians = Math.toRadians(turn.toDouble())
+        cos = kotlin.math.cos(radians).toFloat()
+        sin = kotlin.math.sin(radians).toFloat()
+        val turnedWidth = image.width * abs(cos) + image.height * abs(sin)
+        val turnedHeight = image.width * abs(sin) + image.height * abs(cos)
+        scale = min(area.width / turnedWidth, area.height / turnedHeight)
+    }
+
+    /** Maps a point in the image to the area. */
+    fun map(point: PointF): Offset {
+        val x = (point.x - image.width / 2f) * scale
+        val y = (point.y - image.height / 2f) * scale
+        return Offset(center.x + x * cos - y * sin, center.y + x * sin + y * cos)
+    }
+
+    fun DrawScope.drawPicture(bitmap: ImageBitmap) {
+        withTransform({
+            translate(center.x, center.y)
+            rotate(turn, pivot = Offset.Zero)
+            scale(scale, scale, pivot = Offset.Zero)
+            translate(-image.width / 2f, -image.height / 2f)
+        }) {
+            drawImage(bitmap)
+        }
+    }
+}
+
+private fun Path.addOutline(points: List<Offset>) {
+    if (points.size < 3) return
+    points.forEachIndexed { i, p -> if (i == 0) moveTo(p.x, p.y) else lineTo(p.x, p.y) }
+    close()
 }
