@@ -91,6 +91,8 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextGeometricTransform
+import androidx.compose.ui.text.style.TextIndent
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -437,6 +439,9 @@ private fun ProcessingScreen() {
 @Composable
 private fun TextScreen(image: Bitmap, text: RecognizedText?, onReset: () -> Unit) {
     val context = LocalContext.current
+    // The last text copied, shown so a misread or missed part is easy to spot: Android hides
+    // the clipboard preview for sensitive text.
+    var copied by remember(text) { mutableStateOf<String?>(null) }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
@@ -458,7 +463,7 @@ private fun TextScreen(image: Bitmap, text: RecognizedText?, onReset: () -> Unit
             if (text == null) {
                 CircularProgressIndicator(color = Color.White)
             } else {
-                SensitiveCopies {
+                SensitiveCopies(onCopied = { copied = it }) {
                     SelectionContainer(Modifier.fillMaxSize()) {
                         SelectableLines(image, text.lines, turn, Modifier.fillMaxSize())
                     }
@@ -467,13 +472,24 @@ private fun TextScreen(image: Bitmap, text: RecognizedText?, onReset: () -> Unit
         }
         BottomPanel {
             Text(
-                text = stringResource(if (text == null) R.string.reading_text else R.string.select_text_hint),
+                text = when {
+                    text == null -> stringResource(R.string.reading_text)
+                    copied != null -> stringResource(R.string.copied_text, copied.orEmpty())
+                    else -> stringResource(R.string.select_text_hint)
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    onClick = { text?.let { copyToClipboard(context, it.fullText) } },
+                    onClick = {
+                        text?.let {
+                            copyToClipboard(context, it.fullText)
+                            copied = it.fullText
+                        }
+                    },
                     enabled = text != null,
                 ) {
                     ButtonContent(R.drawable.ic_copy, R.string.copy_all)
@@ -590,7 +606,9 @@ private fun SelectableLines(image: Bitmap, lines: List<TextLine>, turn: Float, m
             },
             modifier = Modifier.fillMaxSize(),
         ) { measurables, constraints ->
-            val placeables = measurables.map { it.measure(Constraints()) }
+            val placeables = measurables.mapIndexed { i, measurable ->
+                measurable.measure(Constraints.fixedWidth(placed[i].width))
+            }
             layout(constraints.maxWidth, constraints.maxHeight) {
                 placeables.forEachIndexed { i, placeable ->
                     val center = placed[i].center
@@ -604,18 +622,26 @@ private fun SelectableLines(image: Bitmap, lines: List<TextLine>, turn: Float, m
     }
 }
 
-private class PlacedLine(val text: String, val style: TextStyle, val center: Offset)
+private class PlacedLine(val text: String, val style: TextStyle, val center: Offset, val width: Int)
+
+/**
+ * Empty room before and after each line, relative to its height, where pressing or dragging
+ * still reaches the first or last letter. ML Kit's line boxes can stop short of the first letter.
+ */
+private const val END_REACH = 0.6f
 
 /**
  * Sizes the line's text to cover the line in the picture: the font follows the height of the
- * line and the text is stretched to its width. A line that is still slanted (when lines lean
- * different ways) gets a level box through its middle that spans the same width.
+ * line and the text is stretched to its width, with [END_REACH] of empty room at each end. A
+ * line that is still slanted (when lines lean different ways) gets a level box through its
+ * middle that spans the same width.
  */
 private fun TextLine.placeOn(picture: PictureMapping, measurer: TextMeasurer, density: Density): PlacedLine? {
     val points = corners.map(picture::map)
     val height = (points[3] - points[0]).getDistance()
     if (height < 1f) return null
     val width = max(abs(points[1].x - points[0].x), height)
+    val reach = height * END_REACH
     val style = with(density) {
         TextStyle(
             fontSize = (height * 0.8f).toSp(),
@@ -628,8 +654,12 @@ private fun TextLine.placeOn(picture: PictureMapping, measurer: TextMeasurer, de
     val center = Offset(points.map { it.x }.average().toFloat(), points.map { it.y }.average().toFloat())
     return PlacedLine(
         text = text,
-        style = style.copy(textGeometricTransform = TextGeometricTransform(scaleX = width / naturalWidth)),
+        style = style.copy(
+            textGeometricTransform = TextGeometricTransform(scaleX = width / naturalWidth),
+            textIndent = with(density) { TextIndent(firstLine = reach.toSp()) },
+        ),
         center = center,
+        width = (width + 2 * reach).roundToInt(),
     )
 }
 
