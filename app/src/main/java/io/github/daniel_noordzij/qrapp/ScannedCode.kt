@@ -7,14 +7,13 @@ import android.net.Uri
 import androidx.annotation.StringRes
 import androidx.core.net.toUri
 import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.text.Text
 import kotlin.math.max
 
-/** A decoded code or a piece of recognised text. Kept in memory only. */
+/** A decoded code. Kept in memory only. */
 class ScannedCode(
     val text: String,
     @param:StringRes val formatName: Int,
-    /** Set only when the result is (or, for text, contains) an http(s) link. */
+    /** Set only when the code is an http(s) link. */
     val link: Uri?,
     /** Outlines to highlight, in the coordinates of the frame or image it was found in. */
     val outlines: List<List<PointF>>,
@@ -35,16 +34,7 @@ private fun Barcode.toScannedCode(): ScannedCode? {
     val text = rawValue?.takeIf { it.isNotEmpty() }
         ?: displayValue?.takeIf { it.isNotEmpty() }
         ?: return null
-    val outline = cornerPoints?.toPointFs()
-        ?: boundingBox?.let {
-            listOf(
-                PointF(it.left.toFloat(), it.top.toFloat()),
-                PointF(it.right.toFloat(), it.top.toFloat()),
-                PointF(it.right.toFloat(), it.bottom.toFloat()),
-                PointF(it.left.toFloat(), it.bottom.toFloat()),
-            )
-        }
-        ?: emptyList()
+    val outline = cornerPoints?.toPointFs() ?: boundingBox?.toCorners() ?: emptyList()
     return ScannedCode(
         text = text,
         formatName = formatName(format),
@@ -53,27 +43,16 @@ private fun Barcode.toScannedCode(): ScannedCode? {
     )
 }
 
-/** Turns OCR output into a result, or null when no text was found. */
-fun Text.toScannedCode(): ScannedCode? {
-    val content = text.trim()
-    if (content.isEmpty()) return null
-    return ScannedCode(
-        text = content,
-        formatName = R.string.format_text,
-        link = content.firstWebLink(),
-        outlines = textBlocks.mapNotNull { it.cornerPoints?.toPointFs() },
-    )
-}
-
-private fun Array<Point>.toPointFs(): List<PointF> =
+internal fun Array<Point>.toPointFs(): List<PointF> =
     map { PointF(it.x.toFloat(), it.y.toFloat()) }
 
-private val WEB_LINK = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
-private val TRAILING_PUNCTUATION = charArrayOf('.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"')
-
-/** The first http(s) link that appears anywhere in the text. */
-private fun String.firstWebLink(): Uri? =
-    WEB_LINK.findAll(this).firstNotNullOfOrNull { it.value.trimEnd(*TRAILING_PUNCTUATION).asWebLink() }
+/** The rectangle's corners, clockwise from the top-left. */
+internal fun Rect.toCorners(): List<PointF> = listOf(
+    PointF(left.toFloat(), top.toFloat()),
+    PointF(right.toFloat(), top.toFloat()),
+    PointF(right.toFloat(), bottom.toFloat()),
+    PointF(left.toFloat(), bottom.toFloat()),
+)
 
 /** Returns the text as a URI if it is a single http or https link, otherwise null. */
 fun String.asWebLink(): Uri? {
